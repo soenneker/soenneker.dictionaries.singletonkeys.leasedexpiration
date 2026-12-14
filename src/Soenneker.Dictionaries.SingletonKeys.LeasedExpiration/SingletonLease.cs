@@ -1,7 +1,6 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
-using Soenneker.Atomics.ValueBools;
 
 namespace Soenneker.Dictionaries.SingletonKeys.LeasedExpiration;
 
@@ -9,7 +8,6 @@ public sealed class SingletonLease<TKey, TValue> : IDisposable, IAsyncDisposable
 {
     private LeasedExpirationSingletonKeyDictionary<TKey, TValue>? _owner;
     private LeasedExpirationEntry<TKey, TValue>? _entry;
-    private ValueAtomicBool _disposed;
 
     /// <summary>
     /// Gets the leased value. Do not use this value after the lease has been disposed.
@@ -29,13 +27,14 @@ public sealed class SingletonLease<TKey, TValue> : IDisposable, IAsyncDisposable
     /// </summary>
     public ValueTask DisposeAsync()
     {
-        if (!_disposed.TrySetTrue())
+        // Only the caller that detaches the owner can access and release the entry.
+        var owner = Interlocked.Exchange(ref _owner, null);
+        if (owner is null)
             return default;
 
-        LeasedExpirationSingletonKeyDictionary<TKey, TValue>? owner = Interlocked.Exchange(ref _owner, null);
-        LeasedExpirationEntry<TKey, TValue>? entry = Interlocked.Exchange(ref _entry, null);
-
-        return owner is not null && entry is not null ? owner.ReleaseLease(entry) : default;
+        var entry = _entry!;
+        _entry = null;
+        return owner.ReleaseLease(entry);
     }
 
     /// <summary>
@@ -43,13 +42,12 @@ public sealed class SingletonLease<TKey, TValue> : IDisposable, IAsyncDisposable
     /// </summary>
     public void Dispose()
     {
-        if (!_disposed.TrySetTrue())
+        var owner = Interlocked.Exchange(ref _owner, null);
+        if (owner is null)
             return;
 
-        LeasedExpirationSingletonKeyDictionary<TKey, TValue>? owner = Interlocked.Exchange(ref _owner, null);
-        LeasedExpirationEntry<TKey, TValue>? entry = Interlocked.Exchange(ref _entry, null);
-
-        if (owner is not null && entry is not null)
-            owner.ReleaseLeaseSync(entry);
+        var entry = _entry!;
+        _entry = null;
+        owner.ReleaseLeaseSync(entry);
     }
 }
