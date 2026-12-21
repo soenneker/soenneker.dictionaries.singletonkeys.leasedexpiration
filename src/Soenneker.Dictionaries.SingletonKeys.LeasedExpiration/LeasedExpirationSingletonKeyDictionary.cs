@@ -109,7 +109,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
                     TValue value = await GetOrCreateNoLock(entry, key, cancellationToken).NoSync();
                     entry.LeaseCount++;
                     ResetExpirationNoLock(entry);
-                    return new SingletonLease<TKey, TValue>(value, this, entry);
+                    return new SingletonLease<TKey, TValue>(value, entry);
                 }
                 catch
                 {
@@ -142,7 +142,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
                     TValue value = GetOrCreateNoLock(entry, key, cancellationToken).AwaitSync();
                     entry.LeaseCount++;
                     ResetExpirationNoLock(entry);
-                    return new SingletonLease<TKey, TValue>(value, this, entry);
+                    return new SingletonLease<TKey, TValue>(value, entry);
                 }
                 catch
                 {
@@ -186,7 +186,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
 
             entry.LeaseCount++;
             ResetExpirationNoLock(entry);
-            lease = new SingletonLease<TKey, TValue>(entry.Value!, this, entry);
+            lease = new SingletonLease<TKey, TValue>(entry.Value!, entry);
             return true;
         }
     }
@@ -401,7 +401,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
 
     private LeasedExpirationEntry<TKey, TValue> GetOrAddEntry(TKey key)
     {
-        return _entries.GetOrAdd(key, static k => new LeasedExpirationEntry<TKey, TValue>(k));
+        return _entries.GetOrAdd(key, static (k, owner) => new LeasedExpirationEntry<TKey, TValue>(owner, k), this);
     }
 
     private void ResetExpirationNoLock(LeasedExpirationEntry<TKey, TValue> entry)

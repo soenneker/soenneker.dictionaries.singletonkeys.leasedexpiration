@@ -4,6 +4,7 @@ namespace Soenneker.Dictionaries.SingletonKeys.LeasedExpiration;
 
 internal sealed class LeasedExpirationEntry<TKey, TValue> where TKey : notnull
 {
+    public readonly LeasedExpirationSingletonKeyDictionary<TKey, TValue> Owner;
     public readonly TKey Key;
     public readonly AsyncLock Lock;
 
@@ -13,8 +14,9 @@ internal sealed class LeasedExpirationEntry<TKey, TValue> where TKey : notnull
     public long ExpiresAtTick;
     public bool ExpirationPending;
 
-    public LeasedExpirationEntry(TKey key)
+    public LeasedExpirationEntry(LeasedExpirationSingletonKeyDictionary<TKey, TValue> owner, TKey key)
     {
+        Owner = owner;
         Key = key;
         Lock = new AsyncLock();
     }

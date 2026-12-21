@@ -6,7 +6,6 @@ namespace Soenneker.Dictionaries.SingletonKeys.LeasedExpiration;
 
 public sealed class SingletonLease<TKey, TValue> : IDisposable, IAsyncDisposable where TKey : notnull
 {
-    private LeasedExpirationSingletonKeyDictionary<TKey, TValue>? _owner;
     private LeasedExpirationEntry<TKey, TValue>? _entry;
 
     /// <summary>
@@ -14,11 +13,9 @@ public sealed class SingletonLease<TKey, TValue> : IDisposable, IAsyncDisposable
     /// </summary>
     public TValue Value { get; }
 
-    internal SingletonLease(TValue value, LeasedExpirationSingletonKeyDictionary<TKey, TValue> owner,
-        LeasedExpirationEntry<TKey, TValue> entry)
+    internal SingletonLease(TValue value, LeasedExpirationEntry<TKey, TValue> entry)
     {
         Value = value;
-        _owner = owner;
         _entry = entry;
     }
 
@@ -27,14 +24,8 @@ public sealed class SingletonLease<TKey, TValue> : IDisposable, IAsyncDisposable
     /// </summary>
     public ValueTask DisposeAsync()
     {
-        // Only the caller that detaches the owner can access and release the entry.
-        var owner = Interlocked.Exchange(ref _owner, null);
-        if (owner is null)
-            return default;
-
-        var entry = _entry!;
-        _entry = null;
-        return owner.ReleaseLease(entry);
+        var entry = Interlocked.Exchange(ref _entry, null);
+        return entry is null ? default : entry.Owner.ReleaseLease(entry);
     }
 
     /// <summary>
@@ -42,12 +33,8 @@ public sealed class SingletonLease<TKey, TValue> : IDisposable, IAsyncDisposable
     /// </summary>
     public void Dispose()
     {
-        var owner = Interlocked.Exchange(ref _owner, null);
-        if (owner is null)
-            return;
-
-        var entry = _entry!;
-        _entry = null;
-        owner.ReleaseLeaseSync(entry);
+        var entry = Interlocked.Exchange(ref _entry, null);
+        if (entry is not null)
+            entry.Owner.ReleaseLeaseSync(entry);
     }
 }

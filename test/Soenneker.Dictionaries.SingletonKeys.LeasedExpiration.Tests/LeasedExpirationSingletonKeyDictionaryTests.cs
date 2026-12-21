@@ -9,6 +9,20 @@ namespace Soenneker.Dictionaries.SingletonKeys.LeasedExpiration.Tests;
 public sealed class LeasedExpirationSingletonKeyDictionaryTests : UnitTest
 {
     [Test]
+    public async Task Concurrent_disposal_releases_only_one_lease()
+    {
+        await using var dictionary = new LeasedExpirationSingletonKeyDictionary<int, string>(TimeSpan.FromMinutes(1), static _ => "value");
+        var first = dictionary.GetLeaseSync(1);
+        var second = dictionary.GetLeaseSync(1);
+
+        await Task.WhenAll(Task.Run(first.Dispose), Task.Run(async () => await first.DisposeAsync()));
+        dictionary.RemoveSync(1).Should().BeFalse();
+
+        second.Dispose();
+        dictionary.RemoveSync(1).Should().BeTrue();
+    }
+
+    [Test]
     public async ValueTask GetLease_reuses_value_before_idle_expiration(CancellationToken cancellationToken)
     {
         var calls = 0;
