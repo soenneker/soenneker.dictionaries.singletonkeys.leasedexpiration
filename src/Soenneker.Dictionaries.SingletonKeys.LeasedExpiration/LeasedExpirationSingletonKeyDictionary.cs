@@ -14,11 +14,13 @@ namespace Soenneker.Dictionaries.SingletonKeys.LeasedExpiration;
 public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpirationSingletonKeyDictionary<TKey, TValue>
     where TKey : notnull
 {
-    private readonly ConcurrentDictionary<TKey, LeasedExpirationEntry<TKey, TValue>> _entries = new();
+    // Only the first table allocation is serialized per closed type. Factories run outside this lock.
+    private static readonly Lock _initializationLock = new();
+    private volatile ConcurrentDictionary<TKey, LeasedExpirationEntry<TKey, TValue>>? _entries;
     private readonly long _idleExpirationMilliseconds;
     private readonly Timer _sweepTimer;
 
-    private Func<TKey, CancellationToken, ValueTask<TValue>>? _factory;
+    private Delegate? _factory;
     private ValueAtomicBool _disposed;
     private ValueAtomicBool _sweeping;
 
@@ -174,7 +176,8 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     {
         lease = null;
 
-        if (!_entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
             return false;
 
         if (!entry.Lock.TryLock(out Releaser releaser))
@@ -201,14 +204,14 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(factory);
 
-        SetFactory((key, cancellationToken) => factory(state, key, cancellationToken));
+        SetFactory((TKey key, CancellationToken cancellationToken) => factory(state, key, cancellationToken));
         return this;
     }
 
     public void SetInitialization(Func<TKey, ValueTask<TValue>> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((key, _) => func(key));
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TKey, CancellationToken, ValueTask<TValue>> func)
@@ -220,25 +223,25 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     public void SetInitialization(Func<ValueTask<TValue>> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((_, _) => func());
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TValue> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((_, _) => new ValueTask<TValue>(func()));
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TKey, TValue> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((key, _) => new ValueTask<TValue>(func(key)));
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TKey, CancellationToken, TValue> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((key, cancellationToken) => new ValueTask<TValue>(func(key, cancellationToken)));
+        SetFactory(func);
     }
 
     public bool TryRemove(TKey key, out TValue? value)
@@ -246,7 +249,8 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         value = default;
         ThrowIfDisposed();
 
-        if (!_entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
             return false;
 
         using (entry.Lock.LockSync())
@@ -267,7 +271,8 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     {
         ThrowIfDisposed();
 
-        if (!_entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
             return new ValueTask<bool>(false);
 
         return TryRemoveAndDispose(key, entry);
@@ -300,7 +305,8 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     {
         ThrowIfDisposed();
 
-        if (!_entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? entry))
             return false;
 
         TValue? value;
@@ -330,7 +336,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     public ValueTask Clear(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        return _entries.IsEmpty ? default : ClearEntries(cancellationToken);
+        return _entries is { IsEmpty: false } ? ClearEntries(cancellationToken) : default;
     }
 
     public void ClearSync()
@@ -357,13 +363,13 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         _sweepTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         await _sweepTimer.DisposeAsync().NoSync();
 
-        if (!_entries.IsEmpty)
+        if (_entries is { IsEmpty: false })
             await ClearEntries(CancellationToken.None).NoSync();
     }
 
     private void QueueSweep()
     {
-        if (_disposed.Value || !_sweeping.TrySetTrue())
+        if (_entries is null || _disposed.Value || !_sweeping.TrySetTrue())
             return;
 
         _ = SweepFromTimer();
@@ -381,13 +387,16 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     private async ValueTask<TValue> CreateNoLock(LeasedExpirationEntry<TKey, TValue> entry, TKey key,
         CancellationToken cancellationToken)
     {
-        Func<TKey, CancellationToken, ValueTask<TValue>>? factory = _factory;
-
-        if (factory is null)
-            throw new InvalidOperationException(
-                "Initialization func for LeasedExpirationSingletonKeyDictionary cannot be null");
-
-        TValue value = await factory(key, cancellationToken).NoSync();
+        TValue value = _factory switch
+        {
+            Func<TKey, TValue> sync => sync(key),
+            Func<TKey, CancellationToken, ValueTask<TValue>> asyncToken => await asyncToken(key, cancellationToken).NoSync(),
+            Func<TKey, ValueTask<TValue>> asyncKey => await asyncKey(key).NoSync(),
+            Func<TKey, CancellationToken, TValue> syncToken => syncToken(key, cancellationToken),
+            Func<TValue> simple => simple(),
+            Func<ValueTask<TValue>> asyncSimple => await asyncSimple().NoSync(),
+            _ => throw new InvalidOperationException("Initialization func for LeasedExpirationSingletonKeyDictionary cannot be null")
+        };
 
         entry.Value = value;
         entry.HasValue = true;
@@ -395,7 +404,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         return value;
     }
 
-    private void SetFactory(Func<TKey, CancellationToken, ValueTask<TValue>> factory)
+    private void SetFactory(Delegate factory)
     {
         ThrowIfDisposed();
 
@@ -406,7 +415,18 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
 
     private LeasedExpirationEntry<TKey, TValue> GetOrAddEntry(TKey key)
     {
-        return _entries.GetOrAdd(key, static (k, owner) => new LeasedExpirationEntry<TKey, TValue>(owner, k), this);
+        var entries = _entries ?? InitializeEntries(key);
+        return entries.GetOrAdd(key, static (k, owner) => new LeasedExpirationEntry<TKey, TValue>(owner, k), this);
+    }
+
+    private ConcurrentDictionary<TKey, LeasedExpirationEntry<TKey, TValue>> InitializeEntries(TKey key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        lock (_initializationLock)
+        {
+            ThrowIfDisposed();
+            return _entries ??= new();
+        }
     }
 
     private void ResetExpirationNoLock(LeasedExpirationEntry<TKey, TValue> entry, long now)
@@ -548,7 +568,10 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
 
     private async ValueTask ClearEntries(CancellationToken cancellationToken)
     {
-        foreach (KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return;
+
+        foreach (KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>> kvp in entries)
         {
             LeasedExpirationEntry<TKey, TValue> entry = kvp.Value;
             TValue? value = default;
@@ -572,7 +595,10 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
 
     private void ClearEntriesSync()
     {
-        foreach (KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return;
+
+        foreach (KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>> kvp in entries)
         {
             LeasedExpirationEntry<TKey, TValue> entry = kvp.Value;
             TValue? value = default;
@@ -611,7 +637,10 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     {
         long now = Environment.TickCount64;
 
-        foreach (KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return;
+
+        foreach (KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>> kvp in entries)
         {
             if (_disposed.Value)
                 return;
@@ -663,7 +692,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     // Every removal holds the entry lock. A replacement for the same key always has its own entry.
     private bool TryRemoveEntry(TKey key, LeasedExpirationEntry<TKey, TValue> entry)
     {
-        if (entry.Removed || !_entries.TryRemove(new KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>>(key, entry)))
+        if (entry.Removed || !_entries!.TryRemove(new KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>>(key, entry)))
             return false;
 
         entry.Removed = true;

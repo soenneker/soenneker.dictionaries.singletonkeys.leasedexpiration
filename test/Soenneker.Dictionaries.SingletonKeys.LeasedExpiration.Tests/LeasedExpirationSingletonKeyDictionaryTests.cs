@@ -9,6 +9,25 @@ namespace Soenneker.Dictionaries.SingletonKeys.LeasedExpiration.Tests;
 public sealed class LeasedExpirationSingletonKeyDictionaryTests : UnitTest
 {
     [Test]
+    public async Task ConcurrentFirstAccessAfterEmptyOperationsInitializesOnce(CancellationToken cancellationToken)
+    {
+        int calls = 0;
+        await using var cache = new LeasedExpirationSingletonKeyDictionary<string, int>(TimeSpan.FromMinutes(5),
+            _ => Interlocked.Increment(ref calls));
+        cache.ClearSync();
+        await cache.Clear(cancellationToken);
+        cache.TryRemove("missing", out _).Should().BeFalse();
+        await Parallel.ForAsync(0, 64, cancellationToken, async (_, token) =>
+        {
+            using var lease = await cache.GetLease("key", token);
+            int value = lease.Value;
+            value.Should().Be(1);
+        });
+
+        calls.Should().Be(1);
+    }
+
+    [Test]
     [Arguments(true)]
     [Arguments(false)]
     public async Task Last_release_after_clear_disposes_only_the_old_value(bool asyncClear)
