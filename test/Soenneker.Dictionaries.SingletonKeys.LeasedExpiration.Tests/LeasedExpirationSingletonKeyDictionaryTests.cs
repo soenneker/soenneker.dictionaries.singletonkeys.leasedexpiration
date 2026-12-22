@@ -9,6 +9,33 @@ namespace Soenneker.Dictionaries.SingletonKeys.LeasedExpiration.Tests;
 public sealed class LeasedExpirationSingletonKeyDictionaryTests : UnitTest
 {
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task Last_release_after_clear_disposes_only_the_old_value(bool asyncClear)
+    {
+        int disposed = 0;
+        await using var dictionary = new LeasedExpirationSingletonKeyDictionary<int, DisposableValue>(
+            TimeSpan.FromMinutes(1), _ => new DisposableValue(() => disposed++));
+        var first = dictionary.GetLeaseSync(1);
+        var second = await dictionary.GetLease(1);
+
+        if (asyncClear)
+            await dictionary.Clear();
+        else
+            dictionary.ClearSync();
+
+        var replacement = await dictionary.GetLease(1);
+        replacement.Value.Should().NotBeSameAs(first.Value);
+        first.Dispose();
+        disposed.Should().Be(0);
+        await second.DisposeAsync();
+        disposed.Should().Be(1);
+        replacement.Dispose();
+        (await dictionary.Remove(1)).Should().BeTrue();
+        disposed.Should().Be(2);
+    }
+
+    [Test]
     public async Task Concurrent_disposal_releases_only_one_lease()
     {
         await using var dictionary = new LeasedExpirationSingletonKeyDictionary<int, string>(TimeSpan.FromMinutes(1), static _ => "value");

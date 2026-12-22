@@ -13,6 +13,7 @@ internal sealed class LeasedExpirationEntry<TKey, TValue> where TKey : notnull
     public int LeaseCount;
     public long ExpiresAtTick;
     public bool ExpirationPending;
+    public bool Removed;
 
     public LeasedExpirationEntry(LeasedExpirationSingletonKeyDictionary<TKey, TValue> owner, TKey key)
     {

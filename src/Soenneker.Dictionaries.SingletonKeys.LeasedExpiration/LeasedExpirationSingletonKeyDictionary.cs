@@ -95,11 +95,14 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
 
             LeasedExpirationEntry<TKey, TValue> entry = GetOrAddEntry(key);
 
-            using (await entry.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = entry.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
                 ThrowIfDisposed();
 
-                if (!IsCurrentEntry(key, entry))
+                if (entry.Removed)
                     continue;
 
                 await ExpireValueForReuseNoLock(entry).NoSync();
@@ -108,7 +111,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
                 {
                     TValue value = await GetOrCreateNoLock(entry, key, cancellationToken).NoSync();
                     entry.LeaseCount++;
-                    ResetExpirationNoLock(entry);
+                    ResetExpirationNoLock(entry, Environment.TickCount64);
                     return new SingletonLease<TKey, TValue>(value, entry);
                 }
                 catch
@@ -132,7 +135,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
             {
                 ThrowIfDisposed();
 
-                if (!IsCurrentEntry(key, entry))
+                if (entry.Removed)
                     continue;
 
                 ExpireValueForReuseNoLockSync(entry);
@@ -141,7 +144,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
                 {
                     TValue value = GetOrCreateNoLock(entry, key, cancellationToken).AwaitSync();
                     entry.LeaseCount++;
-                    ResetExpirationNoLock(entry);
+                    ResetExpirationNoLock(entry, Environment.TickCount64);
                     return new SingletonLease<TKey, TValue>(value, entry);
                 }
                 catch
@@ -181,11 +184,12 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         {
             ThrowIfDisposed();
 
-            if (!IsCurrentEntry(key, entry) || !entry.HasValue || IsExpired(entry))
+            long now = Environment.TickCount64;
+            if (entry.Removed || !entry.HasValue || entry.ExpiresAtTick <= now)
                 return false;
 
             entry.LeaseCount++;
-            ResetExpirationNoLock(entry);
+            ResetExpirationNoLock(entry, now);
             lease = new SingletonLease<TKey, TValue>(entry.Value!, entry);
             return true;
         }
@@ -249,7 +253,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         {
             ThrowIfDisposed();
 
-            if (!IsCurrentEntry(key, entry) || entry.LeaseCount > 0)
+            if (entry.Removed || entry.LeaseCount > 0)
                 return false;
 
             if (!TryRemoveEntry(key, entry))
@@ -273,11 +277,12 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
     {
         TValue? value;
 
-        using (await entry.Lock.Lock(CancellationToken.None).NoSync())
+        AsyncLock gate = entry.Lock;
+        using (gate.TryLock(out Releaser lease) ? lease : await gate.Lock().NoSync())
         {
             ThrowIfDisposed();
 
-            if (!IsCurrentEntry(key, entry) || entry.LeaseCount > 0)
+            if (entry.Removed || entry.LeaseCount > 0)
                 return false;
 
             if (!TryRemoveEntry(key, entry))
@@ -304,7 +309,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         {
             ThrowIfDisposed();
 
-            if (!IsCurrentEntry(key, entry) || entry.LeaseCount > 0)
+            if (entry.Removed || entry.LeaseCount > 0)
                 return false;
 
             if (!TryRemoveEntry(key, entry))
@@ -404,10 +409,10 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         return _entries.GetOrAdd(key, static (k, owner) => new LeasedExpirationEntry<TKey, TValue>(owner, k), this);
     }
 
-    private void ResetExpirationNoLock(LeasedExpirationEntry<TKey, TValue> entry)
+    private void ResetExpirationNoLock(LeasedExpirationEntry<TKey, TValue> entry, long now)
     {
         entry.ExpirationPending = false;
-        entry.ExpiresAtTick = Environment.TickCount64 + _idleExpirationMilliseconds;
+        entry.ExpiresAtTick = now + _idleExpirationMilliseconds;
     }
 
     private ValueTask ExpireValueForReuseNoLock(LeasedExpirationEntry<TKey, TValue> entry)
@@ -464,9 +469,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
             if (!entry.HasValue || entry.LeaseCount > 0)
                 return default;
 
-            bool isCurrent = IsCurrentEntry(entry.Key, entry);
-
-            if (isCurrent && !_disposed.Value)
+            if (!entry.Removed && !_disposed.Value)
             {
                 if (!entry.ExpirationPending && !IsExpired(entry))
                     return default;
@@ -496,9 +499,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
             if (!entry.HasValue || entry.LeaseCount > 0)
                 return;
 
-            bool isCurrent = IsCurrentEntry(entry.Key, entry);
-
-            if (isCurrent && !_disposed.Value)
+            if (!entry.Removed && !_disposed.Value)
             {
                 if (!entry.ExpirationPending && !IsExpired(entry))
                     return;
@@ -529,9 +530,7 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
             if (!entry.HasValue || entry.LeaseCount > 0)
                 return;
 
-            bool isCurrent = IsCurrentEntry(entry.Key, entry);
-
-            if (isCurrent && !_disposed.Value)
+            if (!entry.Removed && !_disposed.Value)
             {
                 if (!entry.ExpirationPending && !IsExpired(entry))
                     return;
@@ -555,7 +554,10 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
             TValue? value = default;
             bool shouldDispose;
 
-            using (await entry.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = entry.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
                 if (!TryRemoveEntry(kvp.Key, entry))
                     continue;
@@ -622,9 +624,12 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
             TValue? value = default;
             var shouldDispose = false;
 
-            using (await entry.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = entry.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
-                if (!IsCurrentEntry(kvp.Key, entry))
+                if (entry.Removed)
                     continue;
 
                 if (!entry.HasValue)
@@ -655,16 +660,14 @@ public class LeasedExpirationSingletonKeyDictionary<TKey, TValue> : ILeasedExpir
         }
     }
 
-    private bool IsCurrentEntry(TKey key, LeasedExpirationEntry<TKey, TValue> entry)
-    {
-        return _entries.TryGetValue(key, out LeasedExpirationEntry<TKey, TValue>? current) &&
-               ReferenceEquals(current, entry);
-    }
-
+    // Every removal holds the entry lock. A replacement for the same key always has its own entry.
     private bool TryRemoveEntry(TKey key, LeasedExpirationEntry<TKey, TValue> entry)
     {
-        return ((ICollection<KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>>>)_entries).Remove(
-            new KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>>(key, entry));
+        if (entry.Removed || !_entries.TryRemove(new KeyValuePair<TKey, LeasedExpirationEntry<TKey, TValue>>(key, entry)))
+            return false;
+
+        entry.Removed = true;
+        return true;
     }
 
     private static bool IsExpired(LeasedExpirationEntry<TKey, TValue> entry)
